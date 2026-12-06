@@ -1,0 +1,10 @@
+streamlit>=1.38.0
+pandas>=2.2.0
+numpy>=1.26.0
+requests>=2.31.0
+plotly>=5.22.0
+kaleido==0.2.1
+pydantic>=2.7.0
+google-genai>=0.8.0
+fpdf2>=2.7.9
+pypdf>=4.2.0
