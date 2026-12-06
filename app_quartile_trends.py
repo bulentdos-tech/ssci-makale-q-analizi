@@ -2,11 +2,11 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import hashlib
 import time
 import json
 import os
 import tempfile
-import urllib.request
 import plotly.express as px
 import plotly.graph_objects as go
 from pydantic import BaseModel, Field
@@ -40,8 +40,8 @@ with st.expander("📖 NASIL KULLANILIR? (Kendi API Anahtarınızı ve SCImago D
         """)
     with g3:
         st.markdown("""
-        **3️⃣ Tek Tıkla Otomatik Kıyaslama ve PDF Raporu**
-        * Taslak PDF makalenizi ve SCImago CSV dosyanızı yükleyin; sistem makalenizin konusunu tespit edip SCImago'daki Q1–Q4 dergilerden otomatik emsal makaleler çeker ve kanıta dayalı kıyaslama yapar.
+        **3️⃣ Deterministik ve Kanıta Dayalı Q1–Q4 Analizi**
+        * Sistem sabit çapa rubriği (`seed=42`, `temperature=0`) ve matematiksel eşik formülü ile aynı makaleye her seferinde tutarlı puan ve Q kararı üretir.
         """)
 
 # =========================================================
@@ -62,24 +62,19 @@ class SingleArticleResult(BaseModel):
 class BatchAnalysisResponse(BaseModel):
     results: List[SingleArticleResult]
 
-class CriterionScore(BaseModel):
+class CriterionAnchorScore(BaseModel):
     criterion_name: str
-    score: int = Field(ge=0, le=20)
+    rubric_level: Literal[1, 2, 3, 4] = Field(description="1=Zayif/Yerel (5 puan), 2=Standart/Kesitsel (10 puan), 3=Guclu/Coklu-Aracilik (15 puan), 4=Zirve/Nedensel-Uluslararasi (20 puan)")
+    fine_adjustment: Literal[-1, 0, 1] = Field(description="Seviye ici ince ayar: -1, 0 veya +1 puan")
     evidence_from_text: str = Field(description="Makale metninden dogrudan tespit edilen somut kanit")
-    justification: str = Field(description="Yalnizca bu kanita ve emsal Q1-Q4 verilerine dayanan gerekce")
+    justification: str = Field(description="Yalnizca bu kanita dayanan gerekce")
 
-class ManuscriptPublishability(BaseModel):
-    publishable_quartile: Literal["Q1", "Q2", "Q3", "Q4"]
+class DeterministicManuscriptEval(BaseModel):
     confidence_level: Literal["Yüksek", "Orta", "Sınırda"]
-    overall_score: int = Field(ge=0, le=100)
-    q1_prob: int = Field(ge=0, le=100)
-    q2_prob: int = Field(ge=0, le=100)
-    q3_prob: int = Field(ge=0, le=100)
-    q4_prob: int = Field(ge=0, le=100)
     decision_summary: str
     detected_profile: str
-    benchmark_comparison_note: str = Field(description="Makalenin cekilen gercek Q1-Q4 emsal calismalarla kiyaslamasi")
-    criteria_scores: List[CriterionScore]
+    benchmark_comparison_note: str
+    criteria_scores: List[CriterionAnchorScore] = Field(description="Tam olarak 5 kriterin her biri icin seviye bazli puanlama")
     strengths: List[str]
     bottlenecks: List[str]
     upgrade_roadmap: List[str]
@@ -91,17 +86,72 @@ def get_turkish_font_path() -> str:
     candidates = [
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/Library/Fonts/Arial.ttf",
-        "/System/Library/Fonts/Supplemental/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     ]
     for path in candidates:
         if os.path.exists(path):
             return path
-    local_font = os.path.join(tempfile.gettempdir(), "DejaVuSans.ttf")
-    if not os.path.exists(local_font):
-        urllib.request.urlretrieve("https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf", local_font)
-    return local_font
+    try:
+        import matplotlib
+        mpl_font = os.path.join(os.path.dirname(matplotlib.__file__), "mpl-data", "fonts", "ttf", "DejaVuSans.ttf")
+        if os.path.exists(mpl_font):
+            return mpl_font
+    except Exception:
+        pass
+    for root, _, files in os.walk("/usr/share/fonts"):
+        for f in files:
+            if f.endswith(".ttf"):
+                return os.path.join(root, f)
+    return ""
+
+def compute_deterministic_quartiles(raw_eval: dict) -> dict:
+    """Kriter seviyelerinden matematiksel olarak kesin toplam puan, Q karari ve olasilik dagilimi uretir."""
+    level_base = {1: 5, 2: 10, 3: 15, 4: 19}
+    processed_criteria = []
+    total_score = 0
+
+    for c in raw_eval.get("criteria_scores", [])[:5]:
+        lvl = int(c["rubric_level"])
+        adj = int(c["fine_adjustment"])
+        sc = max(1, min(20, level_base.get(lvl, 10) + adj))
+        total_score += sc
+        processed_criteria.append({
+            "criterion_name": c["criterion_name"],
+            "score": sc,
+            "evidence_from_text": c["evidence_from_text"],
+            "justification": c["justification"]
+        })
+
+    # Kesin Q esikleri
+    if total_score >= 82:
+        pub_q = "Q1"
+    elif total_score >= 65:
+        pub_q = "Q2"
+    elif total_score >= 48:
+        pub_q = "Q3"
+    else:
+        pub_q = "Q4"
+
+    # Gaussian benzeri mesafe tabanli deterministik olasilik dagilimi (toplam = 100)
+    centers = {"Q1": 90.0, "Q2": 73.0, "Q3": 56.0, "Q4": 35.0}
+    weights = {q: np.exp(-((total_score - c) ** 2) / (2 * (11.0 ** 2))) for q, c in centers.items()}
+    w_sum = sum(weights.values())
+    probs = {q: int(round((w / w_sum) * 100)) for q, w in weights.items()}
+    diff = 100 - sum(probs.values())
+    probs[pub_q] += diff
+
+    return {
+        **raw_eval,
+        "overall_score": total_score,
+        "publishable_quartile": pub_q,
+        "q1_prob": probs["Q1"],
+        "q2_prob": probs["Q2"],
+        "q3_prob": probs["Q3"],
+        "q4_prob": probs["Q4"],
+        "criteria_scores": processed_criteria
+    }
 
 def parse_scimago_csv(uploaded_file) -> pd.DataFrame:
     try:
@@ -135,7 +185,7 @@ def parse_scimago_csv(uploaded_file) -> pd.DataFrame:
         lambda r: f"{str(r).split(',')[0].strip().replace('-', '')[:4]}-{str(r).split(',')[0].strip().replace('-', '')[4:]}"
         if pd.notna(r) and len(str(r).split(',')[0].strip().replace('-', '')) == 8 else None
     )
-    return clean_df.dropna(subset=["ISSN"]).drop_duplicates(subset=["ISSN"])
+    return clean_df.dropna(subset=["ISSN"]).drop_duplicates(subset=["ISSN"]).sort_values("Journal").reset_index(drop=True)
 
 def match_journals_strictly_from_csv(scimago_df: pd.DataFrame, target_q: str, keywords: list) -> pd.DataFrame:
     q_df = scimago_df[scimago_df["Quartile"] == target_q].copy()
@@ -150,6 +200,7 @@ def match_journals_strictly_from_csv(scimago_df: pd.DataFrame, target_q: str, ke
     return matched[cols_to_show].head(10)
 
 def extract_text_from_pdf(uploaded_pdf) -> str:
+    uploaded_pdf.seek(0)
     reader = PdfReader(uploaded_pdf)
     pages = [f"--- Sayfa {i+1} ---\n{page.extract_text() or ''}" for i, page in enumerate(reader.pages)]
     return "\n".join(pages)[:35000]
@@ -190,7 +241,7 @@ def fetch_openalex_articles(issn_list: list, year_from: int, keyword: str, max_p
 def analyze_batch_with_gemini(client: genai.Client, batch: list, start_id: int) -> list:
     items_text = "".join([f"\n--- ID: {start_id + i} ---\nBaşlık: {a['Title']}\nÖzet: {a['Abstract']}\n" for i, a in enumerate(batch)])
     prompt = f"Aşağıdaki {len(batch)} makaleyi yalnızca verilen başlık ve özet metnine sadık kalarak ID numarasını koruyup sınıflandır:\n{items_text}"
-    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=BatchAnalysisResponse, temperature=0.0)
+    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=BatchAnalysisResponse, temperature=0.0, seed=42)
     for attempt in range(3):
         try:
             resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt, config=config)
@@ -210,7 +261,6 @@ def analyze_batch_with_gemini(client: genai.Client, batch: list, start_id: int) 
     return []
 
 def run_auto_benchmark_from_manuscript(client: genai.Client, manuscript_text: str, scimago_df: pd.DataFrame) -> tuple[pd.DataFrame, TopicExtraction]:
-    """Makalenin konusunu cikarir ve SCImago CSV'deki Q1-Q4 dergilerden otomatik emsal makale ceker."""
     topic_prompt = (
         "Asagidaki akademik makalenin ilk bolumunden (baslik ve ozet) OpenAlex veritabaninda "
         "emsal makaleler aramak icin 2-3 kelimelik en temel Ingilizce konu ifadesini ve "
@@ -220,7 +270,7 @@ def run_auto_benchmark_from_manuscript(client: genai.Client, manuscript_text: st
     topic_resp = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=topic_prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=TopicExtraction, temperature=0.0)
+        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=TopicExtraction, temperature=0.0, seed=42)
     )
     topic_info = TopicExtraction(**json.loads(topic_resp.text))
 
@@ -230,7 +280,6 @@ def run_auto_benchmark_from_manuscript(client: genai.Client, manuscript_text: st
         if q_pool.empty:
             continue
         sampled_issns = q_pool.sample(n=min(15, len(q_pool)), random_state=42)["ISSN"].tolist()
-        # Konuya ozel 5 emsal makale cek; yeterince cikmazsa genel havuzdan tamamla
         fetched = fetch_openalex_articles(sampled_issns, 2023, topic_info.search_query, 5, q)
         if len(fetched) < 3:
             extra = fetch_openalex_articles(sampled_issns, 2024, "", 5 - len(fetched), q)
@@ -240,7 +289,6 @@ def run_auto_benchmark_from_manuscript(client: genai.Client, manuscript_text: st
     if not all_bench_articles:
         return pd.DataFrame(), topic_info
 
-    # Tek seferde (veya 10'arli paketlerle) emsalleri kodla (maksimum 20 makale = 2 istek, kota dostu)
     batches = [all_bench_articles[i:i + 10] for i in range(0, len(all_bench_articles), 10)]
     coded_bench = []
     for idx, b in enumerate(batches):
@@ -256,32 +304,35 @@ def run_auto_benchmark_from_manuscript(client: genai.Client, manuscript_text: st
 
 def evaluate_manuscript_publishability(client: genai.Client, manuscript_text: str, scimago_stats: str, benchmark_summary: str) -> dict:
     prompt = (
-        "Sen kanıta dayalı çalışan kıdemli bir SSCI baş editörüsün. "
+        "Sen deterministik ve kanıta dayalı çalışan kıdemli bir SSCI baş editörüsün. "
         "KATI KURAL: Yalnızca aşağıda verilen MAKALE METNİ ve SCImago/OpenAlex gerçek emsal verilerine dayanarak analiz yap. "
-        "Metinde yer almayan hiçbir bilgiyi, örneklemi, istatistiği veya dergi adını KAFANDAN EKLEME veya UYDURMA. "
-        "Her puanın yanına makale metninden doğrudan kanıt (evidence_from_text) yaz ve benchmark_comparison_note alanında "
-        "makaleyi aşağıdaki Q1–Q4 emsal istatistikleriyle doğrudan kıyasla.\n\n"
-        f"1. KULLANICININ YÜKLEDİĞİ SCIMAGO CSV HAVUZU:\n{scimago_stats}\n\n"
-        f"2. OTOMATİK ÇEKİLEN GERÇEK Q1–Q4 EMSAL MAKALE İSTATİSTİKLERİ:\n{benchmark_summary}\n\n"
-        "5 Değerlendirme Ölçütü (Her biri 0-20 puan, toplam 100 puan):\n"
+        "Metinde yer almayan hiçbir bilgiyi, örneklemi, istatistiği veya dergi adını KAFANDAN EKLEME.\n\n"
+        "ÇAPA RUBRİK SEVİYELERİ (Her kriter için 1, 2, 3 veya 4 seç ve -1/0/+1 ince ayar ver):\n"
+        "- Seviye 1 (5 puan): Betimsel/yüzeysel RQ; tek kurum/yerel küçük örneklem (<150); basit betimsel/korelasyonel istatistik.\n"
+        "- Seviye 2 (10 puan): İlişkisel/yordayıcı RQ; orta ölçekli kesitsel tarama veya tekli ölçek uyarlama; standart regresyon/ANOVA.\n"
+        "- Seviye 3 (15 puan): Aracılık/düzenleyicilik veya deneysel/karma desen; çoklu kurum veya güçlü örneklem (>300); YEM/HLM/çok değişkenli analiz.\n"
+        "- Seviye 4 (19 puan): Nedensel mekanizma/boylamsal/kuram inşası; uluslararası/büyük ölçekli ikincil veri (PISA vb.) veya çok merkezli deney; ileri ekonometrik/psikometrik modelleme.\n\n"
+        "5 Değerlendirme Ölçütü:\n"
         "1. Araştırma Sorusu (RQ) Derinliği ve Özgünlüğü\n"
         "2. Metodoloji, Desen ve Analiz Titizliği\n"
         "3. Örneklem Kapsamı ve Genellenebilirlik\n"
         "4. Kuramsal Çerçeve ve Literatüre Katkı\n"
         "5. Akademik Sunum, Tartışma Derinliği ve Dil Kalitesi\n\n"
-        "Eşikler: 82-100 Q1 | 65-81 Q2 | 48-64 Q3 | 0-47 Q4.\n"
-        "q1_prob + q2_prob + q3_prob + q4_prob = 100 olmalıdır. Tüm açıklamaları Türkçe yaz.\n\n"
+        f"1. KULLANICININ YÜKLEDİĞİ SCIMAGO CSV HAVUZU:\n{scimago_stats}\n\n"
+        f"2. OTOMATİK ÇEKİLEN GERÇEK Q1–Q4 EMSAL MAKALE İSTATİSTİKLERİ:\n{benchmark_summary}\n\n"
         f"MAKALE METNİ:\n{manuscript_text}"
     )
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
-        response_schema=ManuscriptPublishability,
-        temperature=0.0
+        response_schema=DeterministicManuscriptEval,
+        temperature=0.0,
+        seed=42
     )
     for attempt in range(3):
         try:
             response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt, config=config)
-            return json.loads(response.text)
+            raw_dict = json.loads(response.text)
+            return compute_deterministic_quartiles(raw_dict)
         except Exception as e:
             if "429" in str(e) and attempt < 2:
                 time.sleep(15)
@@ -294,15 +345,19 @@ def build_manuscript_pdf_report(ev: dict, file_name: str, matched_df: pd.DataFra
     pdf.set_margins(15, 15, 15)
     pdf.set_auto_page_break(auto=True, margin=15)
     font_path = get_turkish_font_path()
-    pdf.add_font("TrFont", "", font_path)
-    pdf.add_font("TrFont", "B", font_path)
+    if font_path:
+        pdf.add_font("TrFont", "", font_path)
+        pdf.add_font("TrFont", "B", font_path)
+        ff = "TrFont"
+    else:
+        ff = "Helvetica"
 
     pdf.add_page()
     w_full = pdf.epw
 
     def safe_mcell(h: float, text: str, style: str = "", size: int = 10):
         pdf.set_x(pdf.l_margin)
-        pdf.set_font("TrFont", style, size)
+        pdf.set_font(ff, style, size)
         clean_txt = str(text).replace("**", "").replace("###", "").replace("##", "")
         pdf.multi_cell(w_full, h, clean_txt, wrapmode="CHAR")
 
@@ -326,13 +381,13 @@ def build_manuscript_pdf_report(ev: dict, file_name: str, matched_df: pd.DataFra
     pdf.ln(1)
 
     pdf.set_x(pdf.l_margin)
-    pdf.set_font("TrFont", "B", 8)
+    pdf.set_font(ff, "B", 8)
     pdf.cell(55, 6, "Ölçüt", border=1)
     pdf.cell(18, 6, "Puan", border=1)
     pdf.cell(107, 6, "Metin Kanıtı & Gerekçe", border=1)
     pdf.ln()
 
-    pdf.set_font("TrFont", "", 8)
+    pdf.set_font(ff, "", 8)
     for item in ev.get("criteria_scores", []):
         pdf.set_x(pdf.l_margin)
         pdf.cell(55, 6, str(item["criterion_name"])[:28], border=1)
@@ -381,7 +436,7 @@ def generate_narrative_sections(client: genai.Client, df: pd.DataFrame, selected
         f"Yöntem (%):\n{ct_m}\n\nRQ Derinliği (%):\n{ct_rq}\n\n"
         'Sadece şu JSON formatında yanıt ver: {"giris_ozet": "...", "yontem_desen_yorumu": "...", "rq_derinlik_yorumu": "...", "stratejik_recete": "..."}'
     )
-    config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0)
+    config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0, seed=42)
     for attempt in range(3):
         try:
             resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt, config=config)
@@ -397,17 +452,12 @@ def generate_narrative_sections(client: genai.Client, df: pd.DataFrame, selected
 # ANA ARAYÜZ SEKMELERİ
 # =========================================================
 tab_ms, tab_trend = st.tabs([
-    "📝 1. Taslak Makale Hangi Q'da Yayınlanır? (Tam Otomatik Emsal Kıyaslamalı)",
+    "📝 1. Taslak Makale Hangi Q'da Yayınlanır? (Deterministik Emsal Kıyaslamalı)",
     "📊 2. Özel Dergi Kabul Trendleri Analizi (Q1–Q4)"
 ])
 
-# ---------------------------------------------------------
-# SEKME 1: TAM OTOMATİK EMSAL KIYASLAMALI MAKALE DEĞERLENDİRME
-# ---------------------------------------------------------
 with tab_ms:
     st.subheader("Taslak Makalenizi ve SCImago CSV Dosyanızı Yükleyin")
-    st.caption("Sistem makalenizin konusunu otomatik çıkarır, yüklediğiniz SCImago CSV'deki Q1–Q4 dergilerden güncel emsal makaleleri çekip kodlar ve makalenizi bu gerçek emsallerle kıyaslayarak Q düzeyini belirler.")
-
     with st.form("manuscript_form"):
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -417,7 +467,7 @@ with tab_ms:
         with c3:
             ms_api_key = st.text_input("3. Kendi Gemini API Anahtarınız *", type="password", placeholder="AIza...", key="ms_key")
 
-        ms_sub = st.form_submit_button("🚀 OTOMATİK EMSAL ÇEK VE MAKALE Q DÜZEYİNİ BELİRLE", type="primary", use_container_width=True)
+        ms_sub = st.form_submit_button("🚀 DETERMINİSTİK ANALİZİ BAŞLAT", type="primary", use_container_width=True)
 
     if ms_sub:
         if not uploaded_pdf or not ms_scimago_csv or not ms_api_key.strip():
@@ -433,36 +483,52 @@ with tab_ms:
             st.error("PDF dosyasından metin okunamadı (taranmış resim olabilir).")
             st.stop()
 
-        client_ms = genai.Client(api_key=ms_api_key.strip())
+        # Dosya icerigi + SCImago hash'i ile ayni girdi icin birebir ayni sonucu koru
+        input_hash = hashlib.sha256((txt + str(len(scimago_parsed))).encode("utf-8")).hexdigest()
+        if "eval_cache" not in st.session_state:
+            st.session_state["eval_cache"] = {}
 
-        with st.status("1/2: Makale konusu tespit ediliyor ve SCImago Q1–Q4 dergilerden emsal makaleler çekiliyor...", expanded=True) as status:
-            df_auto_bench, topic_data = run_auto_benchmark_from_manuscript(client_ms, txt, scimago_parsed)
-            st.write(f"Tespit edilen arama konusu: **{topic_data.search_query}** | Dergi eşleştirme kelimeleri: **{', '.join(topic_data.journal_keywords)}**")
-            if not df_auto_bench.empty:
-                st.write(f"SCImago CSV havuzundan toplam **{len(df_auto_bench)} emsal makale** çekildi ve kodlandı.")
-                # Sekme 2'nin state'ini de otomatik doldur ki kullanici isterse orada da detaylari gorsun
-                st.session_state["analysis_results"] = df_auto_bench
-            else:
-                st.warning("OpenAlex'ten bu konu için yeterli emsal çekilemedi, değerlendirme doğrudan SCImago havuzu ve metin kanıtlarıyla yapılacak.")
-            status.update(label="Emsal veri seti hazırlandı!", state="complete")
-
-        with st.spinner("2/2: Taslak makaleniz gerçek Q1–Q4 emsal istatistikleriyle kıyaslanıyor..."):
-            q_counts = scimago_parsed["Quartile"].value_counts().to_dict()
-            scimago_info = f"Yüklenen SCImago CSV toplam {len(scimago_parsed)} dergi içeriyor. Dağılım: {q_counts}"
-
-            if not df_auto_bench.empty:
-                bench_m = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["research_method"], normalize="index") * 100).round(1).to_string()
-                bench_rq = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["rq_cognitive_level"], normalize="index") * 100).round(1).to_string()
-                bench_s = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["sample_scope"], normalize="index") * 100).round(1).to_string()
-                bench_summary = f"Yöntem (%):\n{bench_m}\n\nRQ Derinliği (%):\n{bench_rq}\n\nÖrneklem Kapsamı (%):\n{bench_s}"
-            else:
-                bench_summary = "Emsal makale çekilemedi; yalnızca SCImago dergi dağılımı ve makale metni kullanıldı."
-
-            st.session_state["ms_eval_result"] = evaluate_manuscript_publishability(client_ms, txt, scimago_info, bench_summary)
+        if input_hash in st.session_state["eval_cache"]:
+            cached = st.session_state["eval_cache"][input_hash]
+            st.session_state["ms_eval_result"] = cached["eval"]
             st.session_state["ms_file_name"] = uploaded_pdf.name
             st.session_state["ms_scimago_df"] = scimago_parsed
-            st.session_state["ms_topic_keywords"] = topic_data.journal_keywords
-            st.session_state["ms_auto_bench_df"] = df_auto_bench
+            st.session_state["ms_topic_keywords"] = cached["kws"]
+            st.session_state["ms_auto_bench_df"] = cached["bench_df"]
+            st.info("⚡ Aynı makale ve veri seti tespit edildi; önbellekten tutarlı sonuç yüklendi.")
+        else:
+            client_ms = genai.Client(api_key=ms_api_key.strip())
+            with st.status("1/2: Makale konusu tespit ediliyor ve SCImago Q1–Q4 dergilerden emsal makaleler çekiliyor...", expanded=True) as status:
+                df_auto_bench, topic_data = run_auto_benchmark_from_manuscript(client_ms, txt, scimago_parsed)
+                st.write(f"Tespit edilen arama konusu: **{topic_data.search_query}** | Dergi kelimeleri: **{', '.join(topic_data.journal_keywords)}**")
+                if not df_auto_bench.empty:
+                    st.write(f"SCImago CSV havuzundan toplam **{len(df_auto_bench)} emsal makale** çekildi.")
+                    st.session_state["analysis_results"] = df_auto_bench
+                status.update(label="Emsal veri seti hazırlandı!", state="complete")
+
+            with st.spinner("2/2: Çapa rubriği ve matematiksel eşik formülü ile değerlendiriliyor..."):
+                q_counts = scimago_parsed["Quartile"].value_counts().to_dict()
+                scimago_info = f"Yüklenen SCImago CSV toplam {len(scimago_parsed)} dergi içeriyor. Dağılım: {q_counts}"
+
+                if not df_auto_bench.empty:
+                    bench_m = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["research_method"], normalize="index") * 100).round(1).to_string()
+                    bench_rq = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["rq_cognitive_level"], normalize="index") * 100).round(1).to_string()
+                    bench_s = (pd.crosstab(df_auto_bench["Quartile"], df_auto_bench["sample_scope"], normalize="index") * 100).round(1).to_string()
+                    bench_summary = f"Yöntem (%):\n{bench_m}\n\nRQ Derinliği (%):\n{bench_rq}\n\nÖrneklem Kapsamı (%):\n{bench_s}"
+                else:
+                    bench_summary = "Emsal makale çekilemedi; yalnızca SCImago dergi dağılımı ve makale metni kullanıldı."
+
+                eval_res = evaluate_manuscript_publishability(client_ms, txt, scimago_info, bench_summary)
+                st.session_state["eval_cache"][input_hash] = {
+                    "eval": eval_res,
+                    "kws": topic_data.journal_keywords,
+                    "bench_df": df_auto_bench
+                }
+                st.session_state["ms_eval_result"] = eval_res
+                st.session_state["ms_file_name"] = uploaded_pdf.name
+                st.session_state["ms_scimago_df"] = scimago_parsed
+                st.session_state["ms_topic_keywords"] = topic_data.journal_keywords
+                st.session_state["ms_auto_bench_df"] = df_auto_bench
 
     if "ms_eval_result" in st.session_state:
         ev = st.session_state["ms_eval_result"]
@@ -546,9 +612,6 @@ with tab_ms:
             use_container_width=True
         )
 
-# ---------------------------------------------------------
-# SEKME 2: ÖZEL DERGİ TREND ANALİZİ
-# ---------------------------------------------------------
 with tab_trend:
     with st.form("control_form"):
         c1, c2 = st.columns(2)
